@@ -4,7 +4,7 @@ import App, { ErrorBoundary } from './App';
 import { ToastProvider } from './components/Toast';
 import './styles.css';
 import './styles/blog.css';
-import './styles/campaigns.css';
+import './styles/marketing.css';
 
 /*
  * Development harness: with VITE_MOCK_WALLET=1 a fake injected wallet is

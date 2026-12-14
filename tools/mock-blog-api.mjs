@@ -367,7 +367,12 @@ function sniffImage(bytes, declaredType = '') {
 const uploadTimes = [];
 
 /* ------------------------------------------------------------------ */
-/* Notification campaigns                                              */
+/* Marketing campaigns                                                 */
+/*                                                                     */
+/* Mirrors the 12 admin endpoints from the backend marketing module   */
+/* (PR #170): overview, list, detail, recipients, immediate send,      */
+/* drafts, publish, schedule, unschedule, duplicate and email          */
+/* templates. In-memory only; restarting resets everything.            */
 /* ------------------------------------------------------------------ */
 
 const CAMPAIGN_ACTIONS = [
@@ -382,29 +387,63 @@ const CAMPAIGN_ACTIONS = [
   'OPEN_ROWN_TRANSFER',
   'OPEN_REFERRALS',
 ];
+const CAMPAIGN_CHANNELS = ['IN_APP', 'PUSH', 'EMAIL'];
+const CAMPAIGN_STATUSES = ['DRAFT', 'SCHEDULED', 'RUNNING', 'COMPLETED', 'PARTIAL'];
+const CONVERSION_ACTIONS = new Set([
+  'OPEN_AIRTIME_PURCHASE',
+  'OPEN_DATA_PURCHASE',
+  'OPEN_FIAT_TRANSFER',
+  'OPEN_CRYPTO_TRANSFER',
+  'OPEN_ROWN_TRANSFER',
+]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+const TEMPLATE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,59}$/;
 
-/** campaignId -> { signature, summary }, so a retry returns the stored run. */
-const campaigns = new Map();
+/** campaignId -> campaign record. */
+const campaignStore = new Map();
+/** campaignId -> { signature, summary } for idempotent immediate sends. */
+const campaignRuns = new Map();
+/** name -> { name, design, updatedAt } */
+const emailTemplates = new Map();
 const campaignSendTimes = [];
 
+/** Deterministic pseudo-random in [0, 1) from a string seed. */
+function seeded(seed) {
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return ((hash >>> 0) % 10000) / 10000;
+}
+
 function campaignSignature(body) {
+  const channels = Array.isArray(body.channels) ? [...body.channels].sort() : ['IN_APP', 'PUSH'];
   return JSON.stringify({
     title: body.title,
     body: body.body,
+    channels,
     actionType: body.actionType ?? 'NONE',
     actionLabel: body.actionLabel ?? null,
     imageUrl: body.imageUrl ?? null,
     expiresAt: body.expiresAt ?? null,
+    emailTemplate: body.emailTemplate
+      ? {
+          heading: body.emailTemplate.heading,
+          footer: body.emailTemplate.footer,
+          color: body.emailTemplate.color,
+        }
+      : null,
   });
 }
 
-function validateCampaign(body) {
+function validateCampaign(body, { forDraft = false } = {}) {
   const errors = [];
 
   /* The request carries content only: the backend derives recipients from each
      user's notification settings, so any audience field is rejected. */
-  for (const field of ['audience', 'userIds', 'confirmAllUsers']) {
+  for (const field of ['audience', 'userIds', 'recipientIds', 'emails', 'phoneNumbers', 'confirmAllUsers']) {
     if (body[field] !== undefined) {
       errors.push(`${field} is not allowed; recipients are derived from user notification settings`);
     }
@@ -421,6 +460,16 @@ function validateCampaign(body) {
   const text = typeof body.body === 'string' ? body.body.trim() : '';
   if (!text) errors.push('body should not be empty');
   else if (text.length > 2000) errors.push('body must be shorter than or equal to 2000 characters');
+
+  if (body.channels !== undefined) {
+    if (!Array.isArray(body.channels) || body.channels.length === 0) {
+      errors.push('channels must contain at least one supported channel');
+    } else if (new Set(body.channels).size !== body.channels.length) {
+      errors.push('channels must contain unique values');
+    } else if (body.channels.some(channel => !CAMPAIGN_CHANNELS.includes(channel))) {
+      errors.push('channels must be one of: IN_APP, PUSH, EMAIL');
+    }
+  }
 
   if (body.actionType !== undefined && !CAMPAIGN_ACTIONS.includes(body.actionType)) {
     errors.push('actionType must be one of the following values: ' + CAMPAIGN_ACTIONS.join(', '));
@@ -444,8 +493,328 @@ function validateCampaign(body) {
     else if (date.getTime() > Date.now() + 365 * 24 * 60 * 60 * 1000) errors.push('expiresAt must be within one year');
   }
 
+  if (body.emailTemplate !== undefined && body.emailTemplate !== null) {
+    const tpl = body.emailTemplate;
+    if (typeof tpl !== 'object' || Array.isArray(tpl)) {
+      errors.push('emailTemplate must be an object');
+    } else {
+      if (typeof tpl.heading !== 'string' || !tpl.heading.trim()) errors.push('emailTemplate.heading should not be empty');
+      else if (tpl.heading.trim().length > 100) errors.push('emailTemplate.heading must be shorter than or equal to 100 characters');
+      if (typeof tpl.footer !== 'string' || !tpl.footer.trim()) errors.push('emailTemplate.footer should not be empty');
+      else if (tpl.footer.trim().length > 500) errors.push('emailTemplate.footer must be shorter than or equal to 500 characters');
+      if (typeof tpl.color !== 'string' || !HEX_RE.test(tpl.color)) errors.push('emailTemplate.color must be a six-digit HEX colour');
+    }
+  }
+
   return errors;
 }
+
+function zeroAnalytics() {
+  return {
+    inApp: { total: 0, read: 0, unread: 0, readRate: null, opened: 0, openRate: null },
+    push: { sent: 0, failed: 0, opened: null, notOpened: null, openRate: null },
+    email: { sent: 0, failed: 0, opens: null, clicks: null },
+    clicks: null,
+    conversions: null,
+    conversionRate: null,
+  };
+}
+
+function syntheticAnalytics(campaign, { recipientCount, acceptedCount }) {
+  if (campaign.legacy) {
+    return {
+      inApp: campaign.channels.includes('IN_APP')
+        ? { total: Math.round(acceptedCount * 0.9), read: Math.round(acceptedCount * 0.5), unread: Math.round(acceptedCount * 0.4), readRate: 55.56, opened: 0, openRate: null }
+        : null,
+      push: { sent: Math.round(acceptedCount * 0.7), failed: Math.max(0, Math.round(recipientCount * 0.01)), opened: null, notOpened: null, openRate: null },
+      email: { sent: Math.round(acceptedCount * 0.3), failed: Math.max(0, Math.round(recipientCount * 0.005)), opens: null, clicks: null },
+      clicks: null,
+      conversions: null,
+      conversionRate: null,
+    };
+  }
+  const r = key => seeded(`${campaign.id}:${key}`);
+  const result = zeroAnalytics();
+
+  if (campaign.channels.includes('IN_APP')) {
+    const total = Math.max(1, Math.round(acceptedCount * (0.85 + r('in-app') * 0.1)));
+    const read = Math.round(total * (0.55 + r('read') * 0.25));
+    const opened = Math.round(total * (0.35 + r('open') * 0.3));
+    result.inApp = {
+      total,
+      read,
+      unread: total - read,
+      readRate: total > 0 ? Number(((read / total) * 100).toFixed(2)) : null,
+      opened,
+      openRate: total > 0 ? Number(((opened / total) * 100).toFixed(2)) : null,
+    };
+  } else {
+    result.inApp = null;
+  }
+
+  if (campaign.channels.includes('PUSH')) {
+    const sent = Math.max(1, Math.round(recipientCount * (0.55 + r('push') * 0.2)));
+    const opened = Math.round(sent * (0.2 + r('push-open') * 0.2));
+    result.push = {
+      sent,
+      failed: Math.max(0, Math.round(recipientCount * 0.01)),
+      opened,
+      notOpened: sent - opened,
+      openRate: sent > 0 ? Number(((opened / sent) * 100).toFixed(2)) : null,
+    };
+  }
+
+  if (campaign.channels.includes('EMAIL')) {
+    const sent = Math.max(1, Math.round(recipientCount * (0.4 + r('email') * 0.15)));
+    result.email = {
+      sent,
+      failed: Math.max(0, Math.round(recipientCount * 0.005)),
+      opens: Math.round(sent * (0.3 + r('email-open') * 0.2)),
+      clicks: Math.round(sent * (0.05 + r('email-click') * 0.08)),
+    };
+  }
+
+  const ctaSupports = CONVERSION_ACTIONS.has(campaign.content?.actionType || 'NONE');
+  if (ctaSupports) {
+    const clicked = Math.max(1, Math.round(recipientCount * (0.05 + r('cta') * 0.08)));
+    const conversions = Math.max(0, Math.round(clicked * (0.15 + r('conv') * 0.2)));
+    result.clicks = clicked;
+    result.conversions = conversions;
+    result.conversionRate = clicked > 0 ? Number(((conversions / clicked) * 100).toFixed(2)) : null;
+  } else {
+    result.clicks = Math.round(recipientCount * (0.02 + r('cta-none') * 0.03));
+    result.conversions = null;
+    result.conversionRate = null;
+  }
+
+  return result;
+}
+
+function materializeRecipients(campaign) {
+  if (!campaign.recipients) {
+    const count = Math.min(60, Math.max(0, campaign.acceptedCount));
+    const created = campaign.startedAt || campaign.createdAt;
+    campaign.recipients = Array.from({ length: count }, (_, index) => {
+      const r = key => seeded(`${campaign.id}:recip:${index}:${key}`);
+      const base = new Date(created).getTime();
+      const at = offsetMinutes => (r(offsetMinutes) > 0.45 ? new Date(base + offsetMinutes * 60_000).toISOString() : null);
+      const userId = `${Math.floor(r('u1') * 0xffff).toString(16).padStart(4, '0')}${index.toString(16).padStart(4, '0')}-85e7-4edf-891b-73f6245933ad`;
+      return {
+        id: `${campaign.id.slice(0, 8)}-${index.toString(16).padStart(4, '0')}-4914-8bad-886d266b8b20`,
+        userId,
+        createdAt: created,
+        readAt: at(5),
+        inboxOpenedAt: campaign.channels.includes('IN_APP') ? at(7) : null,
+        pushOpenedAt: campaign.channels.includes('PUSH') ? at(3) : null,
+        emailOpenedAt: campaign.channels.includes('EMAIL') ? at(12) : null,
+        emailClickedAt: campaign.channels.includes('EMAIL') && r('ec') > 0.75 ? at(14) : null,
+        ctaClickedAt: r('cta') > 0.55 ? at(9) : null,
+        convertedAt: r('conv') > 0.8 ? at(16) : null,
+        push: campaign.channels.includes('PUSH') ? r('push-sent') > 0.1 : null,
+        email: campaign.channels.includes('EMAIL') ? r('email-sent') > 0.08 : null,
+        pushFailureObserved: campaign.channels.includes('PUSH') ? r('push-fail') > 0.93 : null,
+        emailFailureObserved: campaign.channels.includes('EMAIL') ? r('email-fail') > 0.95 : null,
+      };
+    });
+  }
+  return campaign.recipients;
+}
+
+function buildCampaignRecord(body, status, { legacy = false } = {}) {
+  const channels = Array.isArray(body.channels) && body.channels.length
+    ? CAMPAIGN_CHANNELS.filter(channel => body.channels.includes(channel))
+    : ['IN_APP', 'PUSH'];
+  const content = legacy
+    ? null
+    : {
+        title: String(body.title || '').trim(),
+        body: String(body.body || '').trim(),
+        actionType: body.actionType ?? 'NONE',
+        actionLabel: body.actionType && body.actionType !== 'NONE' ? body.actionLabel ?? null : null,
+        imageUrl: body.imageUrl ?? null,
+        expiresAt: body.expiresAt ?? null,
+        emailTemplate: body.emailTemplate ?? null,
+      };
+  const now = new Date().toISOString();
+  return {
+    id: body.campaignId,
+    content,
+    legacy,
+    channels,
+    status,
+    scheduledAt: null,
+    startedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    createdByAddress: ADMIN.address,
+    recipientCount: 0,
+    acceptedCount: 0,
+    suppressedCount: 0,
+    failedCount: 0,
+    analytics: zeroAnalytics(),
+    recipients: null,
+  };
+}
+
+function processCampaignRun(campaign, body) {
+  const stored = campaignRuns.get(campaign.id);
+  const signature = campaignSignature(body ?? campaign.content ?? {});
+  if (stored) {
+    if (stored.signature === signature) return { summary: stored.summary, repeated: true };
+    return { conflict: 'Campaign already exists with different content' };
+  }
+
+  const recipientCount = Number(process.env.MOCK_CAMPAIGN_RECIPIENTS || 12840);
+  const suppressedCount = Math.round(recipientCount * 0.07);
+  const failedCount = process.env.MOCK_CAMPAIGN_PARTIAL === '1' ? Math.ceil(recipientCount * 0.02) : 0;
+  const acceptedCount = Math.max(0, recipientCount - suppressedCount - failedCount);
+  const summary = {
+    campaignId: campaign.id,
+    recipientCount,
+    acceptedCount,
+    suppressedCount,
+    failedCount,
+    partial: failedCount > 0,
+  };
+  campaignRuns.set(campaign.id, { signature, summary });
+
+  const now = new Date().toISOString();
+  campaign.status = summary.partial ? 'PARTIAL' : 'COMPLETED';
+  campaign.startedAt = campaign.startedAt || now;
+  campaign.updatedAt = now;
+  campaign.recipientCount = recipientCount;
+  campaign.acceptedCount = acceptedCount;
+  campaign.suppressedCount = suppressedCount;
+  campaign.failedCount = failedCount;
+  campaign.analytics = syntheticAnalytics(campaign, { recipientCount, acceptedCount });
+  campaign.recipients = null;
+  return { summary, repeated: false };
+}
+
+function publicCampaign(campaign) {
+  const { recipients, ...rest } = campaign;
+  return rest;
+}
+
+/* Seed a representative mix so the dashboards are explorable without sending. */
+(function seedCampaigns() {
+  const now = Date.now();
+  const HOUR_MS = 3_600_000;
+  const seed = (offsetHours, status, overrides) => {
+    const id = randomUUID();
+    const createdAt = new Date(now + offsetHours * HOUR_MS).toISOString();
+    const base = buildCampaignRecord(
+      {
+        campaignId: id,
+        title: overrides.title,
+        body: overrides.body,
+        channels: overrides.channels ?? ['IN_APP', 'PUSH'],
+        actionType: overrides.actionType ?? 'OPEN_AIRTIME_PURCHASE',
+        actionLabel: overrides.actionLabel ?? 'Buy Airtime',
+        imageUrl: overrides.imageUrl ?? null,
+        expiresAt: overrides.expiresAt ?? null,
+        emailTemplate: overrides.emailTemplate ?? null,
+      },
+      status,
+      { legacy: Boolean(overrides.legacy) },
+    );
+    base.createdAt = createdAt;
+    base.updatedAt = new Date(now + (offsetHours + 1) * HOUR_MS).toISOString();
+    base.createdByAddress = ADMIN.address;
+    base.legacy = Boolean(overrides.legacy);
+    if (status === 'DRAFT' || status === 'SCHEDULED') {
+      if (status === 'SCHEDULED') base.scheduledAt = new Date(now + 48 * HOUR_MS).toISOString();
+    } else {
+      const recipientCount = Number(process.env.MOCK_CAMPAIGN_RECIPIENTS || 12840);
+      const suppressedCount = Math.round(recipientCount * 0.07);
+      const failedCount = status === 'PARTIAL' ? Math.ceil(recipientCount * 0.02) : 0;
+      const acceptedCount = Math.max(0, recipientCount - suppressedCount - failedCount);
+      base.recipientCount = recipientCount;
+      base.acceptedCount = acceptedCount;
+      base.suppressedCount = suppressedCount;
+      base.failedCount = failedCount;
+      base.startedAt = new Date(new Date(createdAt).getTime() + 120_000).toISOString();
+      base.analytics = syntheticAnalytics(base, { recipientCount, acceptedCount });
+      if (overrides.legacy) {
+        base.content = null;
+        base.channels = ['IN_APP', 'PUSH'];
+      }
+      campaignRuns.set(id, {
+        signature: campaignSignature(base.content ?? {}),
+        summary: { campaignId: id, recipientCount, acceptedCount, suppressedCount, failedCount, partial: failedCount > 0 },
+      });
+    }
+    campaignStore.set(id, base);
+  };
+
+  seed(-26 * 24, 'COMPLETED', {
+    title: 'Christmas Airtime Cashback',
+    body: 'Buy airtime and enjoy instant cashback.',
+  });
+  seed(-14 * 24, 'COMPLETED', {
+    title: "What's New at Rown",
+    body: 'Discover the latest updates available on Rown.',
+    channels: ['EMAIL'],
+    actionType: 'NONE',
+    emailTemplate: { heading: "What's New at Rown", footer: 'Thank you for being part of Rown.', color: '#246BFD' },
+  });
+  seed(-7 * 24, 'PARTIAL', {
+    title: 'Weekend Data Offer',
+    body: 'Enjoy cashback when you purchase data this weekend.',
+    channels: ['PUSH'],
+    actionType: 'OPEN_DATA_PURCHASE',
+    actionLabel: 'Buy Data',
+  });
+  seed(-2 * 24, 'COMPLETED', {
+    title: 'Invite Friends and Earn',
+    body: 'Share Rown with friends and earn rewards.',
+    channels: ['IN_APP', 'PUSH', 'EMAIL'],
+    actionType: 'OPEN_REFERRALS',
+    actionLabel: 'Invite Friends',
+    emailTemplate: { heading: 'Enjoy More with Rown', footer: 'Thank you for choosing Rown.', color: '#125937' },
+  });
+  seed(-5, 'RUNNING', {
+    title: 'Exclusive Cashback Offer',
+    body: 'Purchase airtime and enjoy instant cashback.',
+    channels: ['IN_APP', 'PUSH'],
+    actionType: 'OPEN_AIRTIME_PURCHASE',
+    actionLabel: 'Buy Airtime',
+  });
+  seed(-3, 'SCHEDULED', {
+    title: 'New Year Bonus',
+    body: 'Start the new year with a bonus on your first top-up.',
+    channels: ['IN_APP', 'PUSH'],
+    actionType: 'OPEN_AIRTIME_PURCHASE',
+    actionLabel: 'Buy Airtime',
+  });
+  seed(-1, 'DRAFT', {
+    title: 'Draft: January Referrals Push',
+    body: 'Draft copy for the January referrals promotion.',
+    channels: ['IN_APP'],
+    actionType: 'OPEN_REFERRALS',
+    actionLabel: 'Invite Friends',
+  });
+  seed(-40 * 24, 'COMPLETED', {
+    title: 'Legacy launch announcement',
+    body: 'Historical campaign',
+    legacy: true,
+  });
+})();
+
+/* Seed email templates. */
+(function seedTemplates() {
+  const now = new Date().toISOString();
+  emailTemplates.set('Cashback Promotion', {
+    name: 'Cashback Promotion',
+    design: { heading: 'Enjoy More with Rown', footer: 'Thank you for choosing Rown.', color: '#125937' },
+    updatedAt: now,
+  });
+  emailTemplates.set('Product Announcement', {
+    name: 'Product Announcement',
+    design: { heading: "What's New at Rown", footer: 'The Rown Team', color: '#246BFD' },
+    updatedAt: now,
+  });
+})();
 
 /* ------------------------------------------------------------------ */
 /* Validation (the same rules, and the same message shapes)            */
@@ -787,46 +1156,372 @@ const server = createServer(async (req, res) => {
       }
     }
 
-    /* ---- notification campaigns ---- */
-    if (path === '/admin/notifications/campaigns' && method === 'POST') {
-      const body = jsonOf(await readBody(req));
-      if (body === null) return fail(res, 400, ['Body must be valid JSON']);
-      const errors = validateCampaign(body);
-      if (errors.length) return fail(res, 400, errors);
-
-      campaignSendTimes.push(Date.now());
-      while (campaignSendTimes.length && campaignSendTimes[0] < Date.now() - 60_000) campaignSendTimes.shift();
-      if (campaignSendTimes.length > 5) {
-        return fail(res, 429, 'Too many campaign requests. Please wait a minute and try again.');
+    /* ---- marketing campaigns ---- */
+    if (path.startsWith('/admin/notifications/')) {
+      if (process.env.MOCK_ADMIN_ROLE === 'ANALYST') {
+        return fail(res, 403, 'Only ADMIN and SUPER_ADMIN roles can manage marketing campaigns');
       }
 
-      const signature = campaignSignature(body);
-      const stored = campaigns.get(body.campaignId);
-      // Reusing the same campaign ID and content is a safe retry; anything else
-      // would be a different campaign, which the API refuses.
-      if (stored) {
-        if (stored.signature === signature) {
-          return ok(res, 'Campaign already processed', stored.summary);
+      /* Immediate send and draft save */
+      if (path === '/admin/notifications/campaigns' && method === 'POST') {
+        const body = jsonOf(await readBody(req));
+        if (body === null) return fail(res, 400, ['Body must be valid JSON']);
+        const errors = validateCampaign(body);
+        if (errors.length) return fail(res, 400, errors);
+
+        campaignSendTimes.push(Date.now());
+        while (campaignSendTimes.length && campaignSendTimes[0] < Date.now() - 60_000) campaignSendTimes.shift();
+        if (campaignSendTimes.length > 5) {
+          return fail(res, 429, 'Too many campaign requests. Please wait a minute and try again.');
         }
-        return fail(res, 409, 'This campaign ID was already used with different content.');
+
+        const existing = campaignStore.get(body.campaignId);
+        if (existing && existing.status === 'DRAFT') {
+          return fail(res, 409, 'Campaign already exists as a draft; publish or replace the draft instead');
+        }
+        if (existing) {
+          const result = processCampaignRun(existing, body);
+          if (result.conflict) return fail(res, 409, result.conflict);
+          return ok(res, 'Campaign processed', result.summary);
+        }
+
+        const campaign = buildCampaignRecord(body, 'RUNNING');
+        campaignStore.set(campaign.id, campaign);
+        const result = processCampaignRun(campaign, body);
+        if (result.conflict) return fail(res, 409, result.conflict);
+        return ok(
+          res,
+          result.summary.partial
+            ? 'Campaign partially processed; retry with the same campaignId and payload'
+            : 'Campaign processed',
+          result.summary,
+        );
       }
 
-      /* The real backend derives recipients from user notification settings.
-         The mock uses a fixed eligible population so the summary is stable. */
-      const recipientCount = Number(process.env.MOCK_CAMPAIGN_RECIPIENTS || 12840);
-      const suppressedCount = Math.round(recipientCount * 0.07);
-      const failedCount = process.env.MOCK_CAMPAIGN_PARTIAL === '1' ? Math.ceil(recipientCount * 0.02) : 0;
-      const acceptedCount = Math.max(0, recipientCount - suppressedCount - failedCount);
-      const summary = {
-        campaignId: body.campaignId,
-        recipientCount,
-        acceptedCount,
-        suppressedCount,
-        failedCount,
-        partial: failedCount > 0,
+      if (path === '/admin/notifications/campaigns/drafts' && method === 'POST') {
+        const body = jsonOf(await readBody(req));
+        if (body === null) return fail(res, 400, ['Body must be valid JSON']);
+        const errors = validateCampaign(body, { forDraft: true });
+        if (errors.length) return fail(res, 400, errors);
+
+        const existing = campaignStore.get(body.campaignId);
+        if (existing && existing.status !== 'DRAFT') {
+          return fail(res, 409, 'A non-draft campaign cannot be overwritten');
+        }
+        if (existing) {
+          const channels = Array.isArray(body.channels) && body.channels.length
+            ? CAMPAIGN_CHANNELS.filter(channel => body.channels.includes(channel))
+            : existing.channels;
+          existing.content = {
+            title: String(body.title).trim(),
+            body: String(body.body).trim(),
+            actionType: body.actionType ?? 'NONE',
+            actionLabel: body.actionType && body.actionType !== 'NONE' ? body.actionLabel ?? null : null,
+            imageUrl: body.imageUrl ?? null,
+            expiresAt: body.expiresAt ?? null,
+            emailTemplate: body.emailTemplate ?? null,
+          };
+          existing.channels = channels;
+          existing.updatedAt = new Date().toISOString();
+        } else {
+          const campaign = buildCampaignRecord(body, 'DRAFT');
+          campaign.createdAt = new Date().toISOString();
+          campaign.updatedAt = campaign.createdAt;
+          campaignStore.set(campaign.id, campaign);
+        }
+        return send(res, 201, { status: true, campaignId: body.campaignId });
+      }
+
+      if (path === '/admin/notifications/campaigns/overview' && method === 'GET') {
+        const filters = parseCampaignFilters(url.searchParams);
+        const matching = filterCampaigns(filters);
+        const counts = CAMPAIGN_STATUSES.map(status => ({
+          status,
+          _count: matching.filter(campaign => campaign.status === status).length,
+        }));
+        const processed = matching.filter(campaign => ['RUNNING', 'COMPLETED', 'PARTIAL'].includes(campaign.status));
+        const totals = {
+          recipientCount: processed.reduce((sum, c) => sum + c.recipientCount, 0),
+          acceptedCount: processed.reduce((sum, c) => sum + c.acceptedCount, 0),
+          suppressedCount: processed.reduce((sum, c) => sum + c.suppressedCount, 0),
+          failedCount: processed.reduce((sum, c) => sum + c.failedCount, 0),
+        };
+        return send(res, 200, {
+          status: true,
+          data: { counts, totals, analytics: aggregateAnalytics(processed) },
+        });
+      }
+
+      if (path === '/admin/notifications/campaigns' && method === 'GET') {
+        const filters = parseCampaignFilters(url.searchParams);
+        const limit = intParam(url.searchParams.get('limit'), 20, 50);
+        const page = intParam(url.searchParams.get('page'), 1, 100_000);
+        const matching = filterCampaigns(filters).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+        const start = (page - 1) * limit;
+        return send(res, 200, {
+          status: true,
+          page,
+          limit,
+          total: matching.length,
+          data: matching.slice(start, start + limit).map(publicCampaign),
+        });
+      }
+
+      const recipientMatch = /^\/admin\/notifications\/campaigns\/([^/]+)\/recipients$/.exec(path);
+      if (recipientMatch && method === 'GET') {
+        const campaign = campaignStore.get(recipientMatch[1]);
+        if (!campaign) return fail(res, 404, 'Campaign not found');
+        const page = intParam(url.searchParams.get('page'), 1, 100_000);
+        const limit = intParam(url.searchParams.get('limit'), 20, 100);
+        const userId = (url.searchParams.get('userId') || '').trim();
+        const all = materializeRecipients(campaign).filter(r => (userId ? r.userId === userId : true));
+        const start = (page - 1) * limit;
+        return send(res, 200, {
+          status: true,
+          legacy: campaign.legacy,
+          page,
+          limit,
+          data: all.slice(start, start + limit),
+        });
+      }
+
+      const actionMatch = /^\/admin\/notifications\/campaigns\/([^/]+)\/(publish|schedule|unschedule|duplicate)$/.exec(path);
+      if (actionMatch && method === 'POST') {
+        const campaign = campaignStore.get(actionMatch[1]);
+        if (!campaign) return fail(res, 404, 'Campaign not found');
+        const action = actionMatch[2];
+
+        if (action === 'publish') {
+          if (campaign.status !== 'DRAFT') return fail(res, 409, 'Only draft campaigns can be published');
+          campaignSendTimes.push(Date.now());
+          while (campaignSendTimes.length && campaignSendTimes[0] < Date.now() - 60_000) campaignSendTimes.shift();
+          if (campaignSendTimes.length > 5) {
+            return fail(res, 429, 'Too many campaign requests. Please wait a minute and try again.');
+          }
+          campaign.status = 'RUNNING';
+          const result = processCampaignRun(campaign, campaign.content);
+          if (result.conflict) return fail(res, 409, result.conflict);
+          return send(res, 201, result.summary);
+        }
+
+        if (action === 'schedule') {
+          const body = jsonOf(await readBody(req));
+          if (body === null) return fail(res, 400, ['Body must be valid JSON']);
+          if (campaign.status !== 'DRAFT') return fail(res, 409, 'Only draft campaigns can be scheduled');
+          const when = typeof body.scheduledAt === 'string' ? new Date(body.scheduledAt) : null;
+          if (!body.scheduledAt || !when || Number.isNaN(when.getTime())) {
+            return fail(res, 400, ['scheduledAt must be a valid ISO-8601 date with a timezone']);
+          }
+          if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(body.scheduledAt)) {
+            return fail(res, 400, ['scheduledAt must contain Z or a timezone offset']);
+          }
+          if (when.getTime() <= Date.now()) return fail(res, 400, ['scheduledAt must be in the future']);
+          const expiresAt = campaign.content?.expiresAt ? new Date(campaign.content.expiresAt) : null;
+          if (expiresAt && expiresAt.getTime() <= when.getTime()) {
+            return fail(res, 400, ['Campaign expiry must be after the scheduled time']);
+          }
+          if (when.getTime() > Date.now() + 365 * 24 * 60 * 60 * 1000) {
+            return fail(res, 400, ['scheduledAt must be within one year']);
+          }
+          campaign.status = 'SCHEDULED';
+          campaign.scheduledAt = when.toISOString();
+          campaign.updatedAt = new Date().toISOString();
+          return send(res, 201, { status: true });
+        }
+
+        if (action === 'unschedule') {
+          if (campaign.status !== 'SCHEDULED') return fail(res, 409, 'Only scheduled campaigns can be unscheduled');
+          campaign.status = 'DRAFT';
+          campaign.scheduledAt = null;
+          campaign.updatedAt = new Date().toISOString();
+          return send(res, 201, { status: true });
+        }
+
+        if (action === 'duplicate') {
+          if (!campaign.content) return fail(res, 409, 'Legacy campaign has no recoverable content to duplicate');
+          const newId = randomUUID();
+          const now = new Date().toISOString();
+          const duplicate = {
+            ...campaign,
+            id: newId,
+            content: {
+              ...campaign.content,
+              expiresAt: null,
+            },
+            status: 'DRAFT',
+            scheduledAt: null,
+            startedAt: null,
+            createdAt: now,
+            updatedAt: now,
+            createdByAddress: ADMIN.address,
+            recipientCount: 0,
+            acceptedCount: 0,
+            suppressedCount: 0,
+            failedCount: 0,
+            analytics: zeroAnalytics(),
+            recipients: null,
+          };
+          campaignStore.set(newId, duplicate);
+          return send(res, 201, { status: true, campaignId: newId });
+        }
+      }
+
+      const detailMatch = /^\/admin\/notifications\/campaigns\/([^/]+)$/.exec(path);
+      if (detailMatch && method === 'GET') {
+        const campaign = campaignStore.get(detailMatch[1]);
+        if (!campaign) return fail(res, 404, 'Campaign not found');
+        return send(res, 200, { status: true, data: publicCampaign(campaign) });
+      }
+
+      /* ---- email templates ---- */
+      if (path === '/admin/notifications/email-templates' && method === 'GET') {
+        const list = [...emailTemplates.values()].sort((a, b) => a.name.localeCompare(b.name));
+        return send(res, 200, list);
+      }
+
+      if (path === '/admin/notifications/email-templates' && method === 'POST') {
+        const body = jsonOf(await readBody(req));
+        if (body === null) return fail(res, 400, ['Body must be valid JSON']);
+        const errors = [];
+        if (typeof body.name !== 'string' || !TEMPLATE_NAME_RE.test(body.name.trim())) {
+          errors.push('name must be 1–60 letters, numbers, spaces, underscores or hyphens, starting with a letter or number');
+        }
+        if (typeof body.heading !== 'string' || !body.heading.trim()) errors.push('heading should not be empty');
+        else if (body.heading.trim().length > 100) errors.push('heading must be shorter than or equal to 100 characters');
+        if (typeof body.footer !== 'string' || !body.footer.trim()) errors.push('footer should not be empty');
+        else if (body.footer.trim().length > 500) errors.push('footer must be shorter than or equal to 500 characters');
+        if (typeof body.color !== 'string' || !HEX_RE.test(body.color)) errors.push('color must be a six-digit HEX colour');
+        if (errors.length) return fail(res, 400, errors);
+
+        const template = {
+          name: body.name.trim(),
+          design: { heading: body.heading.trim(), footer: body.footer.trim(), color: body.color },
+          updatedAt: new Date().toISOString(),
+        };
+        emailTemplates.set(template.name, template);
+        return send(res, 201, template);
+      }
+
+      return fail(res, 404, `No mock handler for ${method} ${path}`);
+    }
+
+    function parseCampaignFilters(searchParams) {
+      const filters = {};
+      const q = (searchParams.get('q') || '').trim();
+      if (q) filters.q = q.slice(0, 150);
+      const status = (searchParams.get('status') || '').trim();
+      if (CAMPAIGN_STATUSES.includes(status)) filters.status = status;
+      const channel = (searchParams.get('channel') || '').trim();
+      if (CAMPAIGN_CHANNELS.includes(channel)) filters.channel = channel;
+      const from = (searchParams.get('from') || '').trim();
+      const to = (searchParams.get('to') || '').trim();
+      if (from) filters.from = new Date(from).getTime();
+      if (to) filters.to = new Date(to).getTime();
+      return filters;
+    }
+
+    function filterCampaigns(filters) {
+      return [...campaignStore.values()].filter(campaign => {
+        if (filters.status && campaign.status !== filters.status) return false;
+        if (filters.channel && !campaign.channels.includes(filters.channel)) return false;
+        if (filters.q) {
+          const haystack = `${campaign.content?.title || ''} ${campaign.content?.body || ''}`.toLowerCase();
+          if (!haystack.includes(filters.q.toLowerCase())) return false;
+        }
+        const created = new Date(campaign.createdAt).getTime();
+        if (filters.from !== undefined && Number.isFinite(filters.from) && created < filters.from) return false;
+        if (filters.to !== undefined && Number.isFinite(filters.to) && created >= filters.to) return false;
+        return true;
+      });
+    }
+
+    function aggregateAnalytics(campaigns) {
+      const totals = {
+        inAppTotal: 0,
+        inAppRead: 0,
+        inAppOpened: 0,
+        inAppTracked: false,
+        pushSent: 0,
+        pushFailed: 0,
+        pushOpened: 0,
+        pushNotOpened: 0,
+        pushTracked: false,
+        emailSent: 0,
+        emailFailed: 0,
+        emailOpens: 0,
+        emailClicks: 0,
+        emailTracked: false,
+        clicks: 0,
+        clicksTracked: false,
+        conversions: 0,
+        conversionsTracked: false,
       };
-      campaigns.set(body.campaignId, { signature, summary });
-      return ok(res, summary.partial ? 'Campaign partially sent' : 'Campaign sent', summary, 201);
+      for (const campaign of campaigns) {
+        const a = campaign.analytics;
+        if (a?.inApp) {
+          totals.inAppTotal += a.inApp.total;
+          totals.inAppRead += a.inApp.read;
+          totals.inAppOpened += a.inApp.opened;
+          if (a.inApp.openRate != null) totals.inAppTracked = true;
+        }
+        if (a?.push) {
+          totals.pushSent += a.push.sent;
+          totals.pushFailed += a.push.failed;
+          if (a.push.opened != null) {
+            totals.pushOpened += a.push.opened;
+            totals.pushTracked = true;
+          }
+          if (a.push.notOpened != null) totals.pushNotOpened += a.push.notOpened;
+        }
+        if (a?.email) {
+          totals.emailSent += a.email.sent;
+          totals.emailFailed += a.email.failed;
+          if (a.email.opens != null) {
+            totals.emailOpens += a.email.opens;
+            totals.emailTracked = true;
+          }
+          if (a.email.clicks != null) totals.emailClicks += a.email.clicks;
+        }
+        if (a?.clicks != null) {
+          totals.clicks += a.clicks;
+          totals.clicksTracked = true;
+        }
+        if (a?.conversions != null) {
+          totals.conversions += a.conversions;
+          totals.conversionsTracked = true;
+        }
+      }
+      const pct = (part, whole) => (whole > 0 ? Number(((part / whole) * 100).toFixed(2)) : null);
+      return {
+        inApp:
+          totals.inAppTotal > 0
+            ? {
+                total: totals.inAppTotal,
+                read: totals.inAppRead,
+                unread: totals.inAppTotal - totals.inAppRead,
+                readRate: pct(totals.inAppRead, totals.inAppTotal),
+                opened: totals.inAppOpened,
+                openRate: totals.inAppTracked ? pct(totals.inAppOpened, totals.inAppTotal) : null,
+              }
+            : null,
+        push: {
+          sent: totals.pushSent,
+          failed: totals.pushFailed,
+          opened: totals.pushTracked ? totals.pushOpened : null,
+          notOpened: totals.pushTracked ? totals.pushNotOpened : null,
+          openRate: totals.pushTracked ? pct(totals.pushOpened, totals.pushSent) : null,
+        },
+        email: {
+          sent: totals.emailSent,
+          failed: totals.emailFailed,
+          opens: totals.emailSent > 0 ? (totals.emailTracked ? totals.emailOpens : null) : null,
+          clicks: totals.emailSent > 0 ? (totals.emailTracked ? totals.emailClicks : null) : null,
+        },
+        clicks: totals.clicksTracked ? totals.clicks : null,
+        conversions: totals.conversionsTracked ? totals.conversions : null,
+        conversionRate:
+          totals.clicksTracked && totals.conversionsTracked ? pct(totals.conversions, totals.clicks) : null,
+      };
     }
 
     /* The analytics screens need the real backend; say so instead of 404ing. */

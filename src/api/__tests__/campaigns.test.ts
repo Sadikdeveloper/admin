@@ -1,9 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, apiBase, isNetworkError } from '../../api';
-import { NotificationEndpointError, createNotificationCampaign } from '../campaigns';
-import type { CreateNotificationCampaignRequest } from '../campaigns';
+import { ApiError, isNetworkError } from '../../api';
+import {
+  duplicateCampaign,
+  getCampaign,
+  getCampaigns,
+  getEmailTemplates,
+  getOverview,
+  getRecipients,
+  marketingApi,
+  NotificationEndpointError,
+  publishDraft,
+  saveDraft,
+  saveEmailTemplate,
+  scheduleCampaign,
+  sendCampaign,
+  unscheduleCampaign,
+} from '../campaigns';
 
-type FetchCall = { url: URL; method: string; body: unknown; headers: Headers };
+type FetchCall = { url: URL; method: string; body: unknown };
 
 const jsonResponse = (payload: unknown, status = 200) =>
   new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
@@ -13,31 +27,14 @@ let calls: FetchCall[] = [];
 function recordingFetch(handler: (url: URL, init: RequestInit) => Response) {
   const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
     const url = new URL(String(input), window.location.origin);
-    calls.push({ url, method: init?.method || 'GET', body: init?.body, headers: init?.headers as Headers });
+    calls.push({ url, method: init?.method || 'GET', body: init?.body });
     return handler(url, init ?? {});
   });
   vi.stubGlobal('fetch', fetchMock);
   return fetchMock;
 }
 
-const REQUEST: CreateNotificationCampaignRequest = {
-  campaignId: '11111111-1111-4111-8111-111111111111',
-  title: 'Save on your next airtime top-up',
-  body: 'Get 5% cashback when you buy airtime this week.',
-  actionType: 'OPEN_AIRTIME_PURCHASE',
-  actionLabel: 'Buy airtime',
-  imageUrl: 'https://cdn.rown.xyz/campaigns/topup.png',
-  expiresAt: '2027-01-14T09:00:00.000Z',
-};
-
-const SUMMARY = {
-  campaignId: '11111111-1111-4111-8111-111111111111',
-  recipientCount: 1200,
-  acceptedCount: 1150,
-  suppressedCount: 40,
-  failedCount: 10,
-  partial: true,
-};
+const JSON_HEADERS = { 'content-type': 'application/json' };
 
 beforeEach(() => {
   calls = [];
@@ -46,121 +43,201 @@ beforeEach(() => {
   localStorage.setItem('rown.admin.refresh', 'refresh-token');
 });
 
-describe('createNotificationCampaign', () => {
-  it('posts content only and unwraps the envelope', async () => {
-    recordingFetch(() => jsonResponse({ status: true, message: 'Campaign accepted', data: SUMMARY }));
+const campaign = {
+  id: '11111111-1111-4111-8111-111111111111',
+  content: {
+    title: 'Cashback',
+    body: 'Buy airtime',
+    actionType: 'OPEN_AIRTIME_PURCHASE',
+    actionLabel: 'Buy Airtime',
+    imageUrl: null,
+    expiresAt: null,
+    emailTemplate: null,
+  },
+  legacy: false,
+  channels: ['IN_APP', 'PUSH'],
+  status: 'COMPLETED',
+  scheduledAt: null,
+  startedAt: '2026-10-01T09:00:00.000Z',
+  createdAt: '2026-10-01T08:00:00.000Z',
+  updatedAt: '2026-10-01T09:05:00.000Z',
+  createdByAddress: '0x1',
+  recipientCount: 100,
+  acceptedCount: 90,
+  suppressedCount: 5,
+  failedCount: 5,
+  analytics: {
+    inApp: { total: 90, read: 40, unread: 50, readRate: 44.44, opened: 30, openRate: 33.33 },
+    push: { sent: 80, failed: 2, opened: 20, notOpened: 60, openRate: 25 },
+    email: null,
+    clicks: 10,
+    conversions: 3,
+    conversionRate: 30,
+  },
+};
 
-    const result = await createNotificationCampaign(REQUEST);
+describe('marketing campaigns API', () => {
+  it('GET /overview unwraps data and passes filters as query params', async () => {
+    const body = {
+      status: true,
+      data: {
+        counts: [{ status: 'DRAFT', _count: 2 }],
+        totals: { recipientCount: 100, acceptedCount: 90, suppressedCount: 5, failedCount: 5 },
+        analytics: { inApp: null, push: { sent: 80, failed: 2, opened: 20, notOpened: 60, openRate: 25 }, email: null, clicks: null, conversions: null, conversionRate: null },
+      },
+    };
+    recordingFetch(() => jsonResponse(body));
+    const result = await getOverview({ from: '2026-10-01T00:00:00.000Z', status: 'COMPLETED', channel: 'PUSH', q: 'cash' });
+    expect(result.counts).toEqual([{ status: 'DRAFT', _count: 2 }]);
+    expect(result.totals.recipientCount).toBe(100);
+    expect(calls[0].url.pathname).toBe('/admin/notifications/campaigns/overview');
+    expect(calls[0].method).toBe('GET');
+    expect(calls[0].url.searchParams.get('from')).toBe('2026-10-01T00:00:00.000Z');
+    expect(calls[0].url.searchParams.get('status')).toBe('COMPLETED');
+    expect(calls[0].url.searchParams.get('channel')).toBe('PUSH');
+    expect(calls[0].url.searchParams.get('q')).toBe('cash');
+  });
 
+  it('GET /campaigns returns the flat wrapper {page, limit, total, data}', async () => {
+    recordingFetch(() => jsonResponse({ status: true, page: 2, limit: 20, total: 30, data: [campaign] }));
+    const result = await getCampaigns({ page: 2, limit: 20, status: 'PARTIAL' });
+    expect(result.total).toBe(30);
+    expect(result.page).toBe(2);
+    expect(result.data).toHaveLength(1);
+    expect(result.data[0].id).toBe(campaign.id);
+    expect(calls[0].url.searchParams.get('limit')).toBe('20');
+    expect(calls[0].url.searchParams.get('page')).toBe('2');
+    expect(calls[0].url.searchParams.get('status')).toBe('PARTIAL');
+  });
+
+  it('GET /campaigns/:id unwraps {status, data}', async () => {
+    recordingFetch(() => jsonResponse({ status: true, data: campaign }));
+    const result = await getCampaign(campaign.id);
+    expect(result).toEqual(campaign);
+    expect(calls[0].url.pathname).toBe(`/admin/notifications/campaigns/${campaign.id}`);
+  });
+
+  it('GET /recipients returns the wrapper without a total and supports userId filter', async () => {
+    recordingFetch(() =>
+      jsonResponse({
+        status: true,
+        legacy: false,
+        page: 1,
+        limit: 20,
+        data: [{ id: 'r1', userId: '55555555-5555-4555-8555-555555555555', createdAt: '2026-10-01T09:00:00.000Z' }],
+      }),
+    );
+    const result = await getRecipients(campaign.id, { page: 1, limit: 20, userId: '55555555-5555-4555-8555-555555555555' });
+    expect(result.legacy).toBe(false);
+    expect(result.data).toHaveLength(1);
+    expect(result.data[0].userId).toBe('55555555-5555-4555-8555-555555555555');
+    expect('total' in result).toBe(false);
+    expect(calls[0].url.searchParams.get('userId')).toBe('55555555-5555-4555-8555-555555555555');
+  });
+
+  it('POST /campaigns unwraps data processing result', async () => {
+    recordingFetch(() =>
+      jsonResponse({
+        status: true,
+        message: 'Campaign processed',
+        data: { campaignId: campaign.id, recipientCount: 100, acceptedCount: 90, suppressedCount: 5, failedCount: 5, partial: true },
+      }),
+    );
+    const payload = { campaignId: campaign.id, title: 'Title', body: 'Body', channels: ['IN_APP'] as const };
+    const result = await sendCampaign({ ...payload, channels: ['IN_APP'] });
+    expect(result.partial).toBe(true);
+    expect(result.campaignId).toBe(campaign.id);
     expect(calls[0].method).toBe('POST');
     expect(calls[0].url.pathname).toBe('/admin/notifications/campaigns');
-    expect(calls[0].url.search).toBe('');
-    expect(calls[0].headers.get('Authorization')).toBe('Bearer access-token');
-    expect(calls[0].headers.get('Content-Type')).toBe('application/json');
-    expect(JSON.parse(String(calls[0].body))).toEqual(REQUEST);
-    expect(result.acceptedCount).toBe(1150);
-    expect(result.partial).toBe(true);
+    expect(JSON.parse(String(calls[0].body))).toEqual({ campaignId: campaign.id, title: 'Title', body: 'Body', channels: ['IN_APP'] });
   });
 
-  it('never sends audience, userIds or confirmAllUsers', async () => {
-    recordingFetch(() => jsonResponse({ data: SUMMARY }));
-    await createNotificationCampaign(REQUEST);
-
-    const body = JSON.parse(String(calls[0].body));
-    expect(body).not.toHaveProperty('audience');
-    expect(body).not.toHaveProperty('userIds');
-    expect(body).not.toHaveProperty('confirmAllUsers');
+  it('POST /drafts returns {campaignId} and a 201', async () => {
+    recordingFetch(() => jsonResponse({ status: true, campaignId: campaign.id }, 201));
+    const result = await saveDraft({ campaignId: campaign.id, title: 'T', body: 'B', channels: ['IN_APP'] });
+    expect(result.campaignId).toBe(campaign.id);
+    expect(calls[0].url.pathname).toBe('/admin/notifications/campaigns/drafts');
   });
 
-  it('accepts a bare data payload from an older proxy', async () => {
-    recordingFetch(() => jsonResponse(SUMMARY));
-    const result = await createNotificationCampaign(REQUEST);
-    expect(result.campaignId).toBe(SUMMARY.campaignId);
-  });
-
-  it('omits optional fields that are empty', async () => {
-    recordingFetch(() => jsonResponse({ data: SUMMARY }));
-    await createNotificationCampaign({
-      campaignId: '22222222-2222-4222-8222-222222222222',
-      title: 'A simple note',
-      body: 'Just checking in.',
-    });
-
-    const body = JSON.parse(String(calls[0].body));
-    expect(body).toEqual({
-      campaignId: '22222222-2222-4222-8222-222222222222',
-      title: 'A simple note',
-      body: 'Just checking in.',
-    });
-    expect(body).not.toHaveProperty('actionLabel');
-    expect(body).not.toHaveProperty('imageUrl');
-    expect(body).not.toHaveProperty('expiresAt');
-  });
-
-  it('uses a relative path by default so a remote browser never calls localhost', async () => {
-    const fetchMock = recordingFetch(() => jsonResponse({ data: SUMMARY }));
-    await createNotificationCampaign(REQUEST);
-    expect(apiBase).toBe('');
-    expect(fetchMock.mock.calls[0][0]).toBe('/admin/notifications/campaigns');
-  });
-});
-
-describe('campaign errors', () => {
-  it('passes a 400 validation array through as readable field messages', async () => {
+  it('POST /:id/publish unwraps the DIRECT response body', async () => {
     recordingFetch(() =>
-      jsonResponse(
-        {
-          statusCode: 400,
-          message: ['title must be shorter than or equal to 120 characters', 'body must be shorter than or equal to 2000 characters'],
-          error: 'Bad Request',
-        },
-        400,
-      ),
+      jsonResponse({ campaignId: campaign.id, recipientCount: 100, acceptedCount: 90, suppressedCount: 5, failedCount: 5, partial: false }, 201),
     );
+    const result = await publishDraft(campaign.id);
+    expect(result.campaignId).toBe(campaign.id);
+    expect(result.recipientCount).toBe(100);
+    expect(calls[0].url.pathname).toBe(`/admin/notifications/campaigns/${campaign.id}/publish`);
+    expect(calls[0].method).toBe('POST');
+  });
 
-    const error = (await createNotificationCampaign(REQUEST).catch((e: unknown) => e)) as ApiError;
+  it('POST /:id/schedule sends scheduledAt and unschedule posts empty body', async () => {
+    recordingFetch(() => jsonResponse({ status: true }, 201));
+    await scheduleCampaign(campaign.id, '2026-12-20T10:00:00.000Z');
+    expect(calls[0].url.pathname).toBe(`/admin/notifications/campaigns/${campaign.id}/schedule`);
+    expect(JSON.parse(String(calls[0].body))).toEqual({ scheduledAt: '2026-12-20T10:00:00.000Z' });
+
+    await unscheduleCampaign(campaign.id);
+    expect(calls[1].url.pathname).toBe(`/admin/notifications/campaigns/${campaign.id}/unschedule`);
+  });
+
+  it('POST /:id/duplicate returns the new draft campaignId', async () => {
+    recordingFetch(() => jsonResponse({ status: true, campaignId: '22222222-2222-4222-8222-222222222222' }, 201));
+    const result = await duplicateCampaign(campaign.id);
+    expect(result.campaignId).toBe('22222222-2222-4222-8222-222222222222');
+  });
+
+  it('GET /email-templates returns the direct array', async () => {
+    recordingFetch(() =>
+      jsonResponse([{ name: 'Cashback', design: { heading: 'H', footer: 'F', color: '#125937' }, updatedAt: '2026-10-01T09:00:00.000Z' }]),
+    );
+    const result = await getEmailTemplates();
+    expect(result).toHaveLength(1);
+    expect(result[0].design.color).toBe('#125937');
+    expect(calls[0].url.pathname).toBe('/admin/notifications/email-templates');
+  });
+
+  it('POST /email-templates sends flat design fields and returns the direct template', async () => {
+    recordingFetch(() =>
+      jsonResponse({ name: 'Cashback', design: { heading: 'H', footer: 'F', color: '#125937' }, updatedAt: '2026-10-01T09:00:00.000Z' }, 201),
+    );
+    const result = await saveEmailTemplate({ name: 'Cashback', heading: 'H', footer: 'F', color: '#125937' });
+    expect(result.name).toBe('Cashback');
+    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'Cashback', heading: 'H', footer: 'F', color: '#125937' });
+  });
+
+  it('surfaces server validation messages and 409 conflicts as ApiError', async () => {
+    recordingFetch(() => jsonResponse({ status: false, message: ['title should not be empty', 'body should not be empty'] }, 400));
+    await expect(sendCampaign({ campaignId: campaign.id, title: '', body: '', channels: ['IN_APP'] })).rejects.toMatchObject({
+      status: 400,
+      serverMessages: ['title should not be empty', 'body should not be empty'],
+    });
+
+    recordingFetch(() => jsonResponse({ status: false, message: 'Campaign already exists with different content' }, 409));
+    await expect(sendCampaign({ campaignId: campaign.id, title: 'T', body: 'B', channels: ['IN_APP'] })).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
+  it('turns network failures into a network error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))));
+    try {
+      await getOverview();
+      throw new Error('expected rejection');
+    } catch (error) {
+      expect(isNetworkError(error)).toBe(true);
+    }
+  });
+
+  it('flags 404 responses that mean the endpoint is missing on an older backend', async () => {
+    recordingFetch(() => jsonResponse({ status: false, message: 'Cannot POST /admin/notifications/campaigns' }, 404));
+    const error = await scheduleCampaign(campaign.id, '2026-12-20T10:00:00.000Z').catch(e => e);
     expect(error).toBeInstanceOf(ApiError);
-    expect(error.status).toBe(400);
-    expect(error.serverMessages).toHaveLength(2);
-    expect(error.message).toContain('title must be shorter');
-    expect(error.message).toContain('body must be shorter');
-  });
-
-  it('explains a forbidden role (403) and a rate limit (429)', async () => {
-    recordingFetch(() => jsonResponse({ status: false, message: 'Forbidden' }, 403));
-    const forbidden = (await createNotificationCampaign(REQUEST).catch((e: unknown) => e)) as ApiError;
-    expect(forbidden.status).toBe(403);
-    expect(forbidden.message.toLowerCase()).toMatch(/permission|contact your team lead/);
-
-    calls = [];
-    recordingFetch(() => jsonResponse({ message: 'Too many requests' }, 429));
-    const throttled = (await createNotificationCampaign(REQUEST).catch((e: unknown) => e)) as ApiError;
-    expect(throttled.status).toBe(429);
-    expect(throttled.message.toLowerCase()).toMatch(/many requests|too many|wait|slow/);
-  });
-
-  it('turns a network failure into status 0 with an offline message', async () => {
-    vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('Failed to fetch'))));
-    const error = (await createNotificationCampaign(REQUEST).catch((e: unknown) => e)) as ApiError;
-    expect(isNetworkError(error)).toBe(true);
-    expect(error.message.toLowerCase()).toMatch(/internet|reach|offline|connection/);
-  });
-
-  it('explains a missing POST route instead of a refused campaign', async () => {
-    recordingFetch(() =>
-      jsonResponse({ statusCode: 404, message: 'Cannot POST /admin/notifications/campaigns', error: 'Not Found' }, 404),
-    );
-    const error = (await createNotificationCampaign(REQUEST).catch((e: unknown) => e)) as NotificationEndpointError;
     expect(error).toBeInstanceOf(NotificationEndpointError);
-    expect(error.status).toBe(404);
-    expect(error.message).toMatch(/notification campaigns API is unavailable/i);
-    expect(error.message).toMatch(/notifications module|proxy/);
   });
 
-  it('leaves an ordinary 404 alone', async () => {
-    recordingFetch(() => jsonResponse({ message: 'Not Found' }, 404));
-    const error = (await createNotificationCampaign(REQUEST).catch((e: unknown) => e)) as ApiError;
-    expect(error).toBeInstanceOf(ApiError);
-    expect(error).not.toBeInstanceOf(NotificationEndpointError);
+  it('exposes the same client through marketingApi', () => {
+    expect(marketingApi.getCampaigns).toBe(getCampaigns);
+    expect(marketingApi.sendCampaign).toBe(sendCampaign);
+    expect(marketingApi.saveEmailTemplate).toBe(saveEmailTemplate);
   });
 });

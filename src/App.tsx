@@ -7,7 +7,9 @@ import {
   CircleAlert,
   Copy,
   Image as ImageIcon,
+  LayoutDashboard,
   LogOut,
+  Mail,
   Megaphone,
   MessageSquare,
   Newspaper,
@@ -20,8 +22,9 @@ import * as api from './api';
 import * as blogApi from './api/blog';
 import { DEFAULT_PERIOD, shortAddress } from './lib/format';
 import { navGuard } from './lib/nav-guard';
-import { isAnalyticsRoute, parseRoute, routeToHash, routesEqual } from './lib/routes';
+import { isAnalyticsRoute, isMarketingRoute, parseRoute, routeToHash, routesEqual } from './lib/routes';
 import type { Route, RouteName } from './lib/routes';
+import { canAccessMarketing } from './lib/roles';
 import type { BrowserWallet, Page } from './types';
 import { Banner } from './components/ui';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -29,7 +32,12 @@ import { BlogPostsPage } from './blog/BlogPostsPage';
 import { BlogEditorPage } from './blog/BlogEditorPage';
 import { BlogMediaPage } from './blog/BlogMediaPage';
 import { BlogCommentsPage } from './blog/BlogCommentsPage';
-import { CampaignsPage } from './campaigns/CampaignsPage';
+import { MarketingOverviewPage } from './marketing/MarketingOverviewPage';
+import { CampaignsListPage } from './marketing/CampaignsListPage';
+import { CampaignComposerPage } from './marketing/CampaignComposerPage';
+import { CampaignDetailPage } from './marketing/CampaignDetailPage';
+import { EmailTemplatesPage } from './marketing/EmailTemplatesPage';
+import { EmailTemplateEditorPage } from './marketing/EmailTemplateEditorPage';
 import { SignInPage } from './pages/SignInPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { MoneyAnalyticsPage } from './pages/MoneyAnalyticsPage';
@@ -119,15 +127,36 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
     label: 'Marketing',
     items: [
       {
-        key: 'campaigns',
+        key: 'marketing-overview',
+        label: 'Overview',
+        icon: <LayoutDashboard size={17} />,
+        route: { name: 'marketing-overview' },
+        activeOn: ['marketing-overview'],
+      },
+      {
+        key: 'marketing-campaigns',
         label: 'Campaigns',
         icon: <Megaphone size={17} />,
-        route: { name: 'campaigns' },
-        activeOn: ['campaigns'],
+        route: { name: 'marketing-campaigns', status: null },
+        // Status tabs, the composer and a campaign's details all belong to Campaigns.
+        activeOn: ['marketing-campaigns', 'marketing-new', 'marketing-edit', 'marketing-campaign'],
+      },
+      {
+        key: 'marketing-templates',
+        label: 'Email Templates',
+        icon: <Mail size={17} />,
+        route: { name: 'marketing-templates' },
+        activeOn: ['marketing-templates', 'marketing-template-editor'],
       },
     ],
   },
 ];
+
+/** Marketing items are hidden from roles that cannot use the module (e.g. ANALYST). */
+function visibleNavGroups(role: string | null | undefined): typeof NAV_GROUPS {
+  if (canAccessMarketing(role)) return NAV_GROUPS;
+  return NAV_GROUPS.filter(group => group.label !== 'Marketing');
+}
 
 function isMobileBrowser(): boolean {
   const ua = navigator.userAgent;
@@ -672,6 +701,8 @@ export default function App() {
     topups: { data: topupData, load: loadTopups },
   };
 
+  const marketingAllowed = canAccessMarketing(admin.role);
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -684,7 +715,7 @@ export default function App() {
         </div>
 
         <nav className="side-nav" aria-label="Console sections">
-          {NAV_GROUPS.map(group => (
+          {visibleNavGroups(admin.role).map(group => (
             <div className="side-nav-group" key={group.label}>
               <span className="side-nav-label">{group.label}</span>
               {group.items.map(item => {
@@ -847,7 +878,58 @@ export default function App() {
 
         {route.name === 'blog-comments' && <BlogCommentsPage onNavigate={navigate} />}
 
-        {route.name === 'campaigns' && <CampaignsPage />}
+        {isMarketingRoute(route) && !marketingAllowed && (
+          <>
+            <header className="content-head">
+              <div>
+                <p className="eyebrow">MARKETING</p>
+                <h1>Marketing is restricted</h1>
+                <p className="subtle">
+                  Marketing campaigns are available to ADMIN and SUPER_ADMIN operators only. Your account does not have
+                  access to this section.
+                </p>
+              </div>
+            </header>
+            <div className="panel inline-empty">
+              <CircleAlert size={24} />
+              <p>Ask a SUPER_ADMIN to grant access, or return to the dashboard.</p>
+              <button type="button" className="btn btn-primary btn-sm" onClick={() => navigate({ name: 'overview' })}>
+                Back to overview
+              </button>
+            </div>
+          </>
+        )}
+
+        {marketingAllowed && route.name === 'marketing-overview' && <MarketingOverviewPage onNavigate={navigate} />}
+
+        {marketingAllowed && route.name === 'marketing-campaigns' && (
+          <CampaignsListPage
+            statusFilter={route.status}
+            onNavigate={navigate}
+          />
+        )}
+
+        {marketingAllowed && route.name === 'marketing-new' && (
+          <CampaignComposerPage campaignId={null} onNavigate={navigate} />
+        )}
+
+        {marketingAllowed && route.name === 'marketing-edit' && (
+          <CampaignComposerPage key={route.campaignId} campaignId={route.campaignId} onNavigate={navigate} />
+        )}
+
+        {marketingAllowed && route.name === 'marketing-campaign' && (
+          <CampaignDetailPage campaignId={route.campaignId} tab={route.tab} onNavigate={navigate} />
+        )}
+
+        {marketingAllowed && route.name === 'marketing-templates' && <EmailTemplatesPage onNavigate={navigate} />}
+
+        {marketingAllowed && route.name === 'marketing-template-editor' && (
+          <EmailTemplateEditorPage
+            key={route.templateName ?? 'new'}
+            templateName={route.templateName}
+            onNavigate={navigate}
+          />
+        )}
       </main>
 
       <ConfirmDialog
@@ -857,8 +939,9 @@ export default function App() {
           <>
             <p>{guardPrompt}</p>
             <p className="confirm-hint">
-              A copy stays in this browser, so nothing is lost on this device — but the post will not be saved on the
-              server until you come back and save it.
+              {pendingNav.current?.next?.name === 'blog-editor'
+                ? 'A copy stays in this browser, so nothing is lost on this device — but the post will not be saved on the server until you come back and save it.'
+                : 'Anything you have typed here has not been saved to the server.'}
             </p>
           </>
         }

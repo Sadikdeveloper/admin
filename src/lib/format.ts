@@ -1,5 +1,7 @@
 import type { Growth, PeriodMetric, Provider, UserGroup, Group } from '../api';
 
+export { relativeTime } from './blog';
+
 /* ------------------------------------------------------------------ */
 /* Periods                                                             */
 /* ------------------------------------------------------------------ */
