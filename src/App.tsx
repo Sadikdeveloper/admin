@@ -8,6 +8,7 @@ import {
   Copy,
   Image as ImageIcon,
   LogOut,
+  Megaphone,
   MessageSquare,
   Newspaper,
   PlugZap,
@@ -28,6 +29,7 @@ import { BlogPostsPage } from './blog/BlogPostsPage';
 import { BlogEditorPage } from './blog/BlogEditorPage';
 import { BlogMediaPage } from './blog/BlogMediaPage';
 import { BlogCommentsPage } from './blog/BlogCommentsPage';
+import { CampaignsPage } from './campaigns/CampaignsPage';
 import { SignInPage } from './pages/SignInPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { MoneyAnalyticsPage } from './pages/MoneyAnalyticsPage';
@@ -111,6 +113,18 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       },
       { key: 'blog-media', label: 'Media', icon: <ImageIcon size={17} />, route: { name: 'blog-media' }, activeOn: ['blog-media'] },
       { key: 'blog-comments', label: 'Comments', icon: <MessageSquare size={17} />, route: { name: 'blog-comments' }, activeOn: ['blog-comments'] },
+    ],
+  },
+  {
+    label: 'Marketing',
+    items: [
+      {
+        key: 'campaigns',
+        label: 'Campaigns',
+        icon: <Megaphone size={17} />,
+        route: { name: 'campaigns' },
+        activeOn: ['campaigns'],
+      },
     ],
   },
 ];
@@ -832,6 +846,8 @@ export default function App() {
         {route.name === 'blog-media' && <BlogMediaPage />}
 
         {route.name === 'blog-comments' && <BlogCommentsPage onNavigate={navigate} />}
+
+        {route.name === 'campaigns' && <CampaignsPage />}
       </main>
 
       <ConfirmDialog
