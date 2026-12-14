@@ -5,14 +5,16 @@
  *   node tools/mock-blog-api.mjs                     # listens on 0.0.0.0:3000
  *   MOCK_BLOG_MEDIA=off node tools/mock-blog-api.mjs # simulate "storage not configured" (503)
  *   MOCK_BLOG_EMPTY=1 node tools/mock-blog-api.mjs   # start with no posts, media or comments
+ *   MOCK_CAMPAIGN_PARTIAL=1 node tools/mock-blog-api.mjs  # make campaigns return partial: true
  *
  * It implements the admin auth handshake plus every /admin/blog route from the
- * backend's docs/blog-module.md, with in-memory data, the same envelope
+ * backend's docs/blog-module.md and POST /admin/notifications/campaigns from
+ * docs/admin-notification-campaigns.md, with in-memory data, the same envelope
  * ({ status, message, data }), and the same failure shapes the console has to
- * handle: 400 with an array of validation messages, 409 on a duplicate slug,
- * 429 above 15 uploads/minute, 404 for missing rows and 503 when media storage
- * is not configured. Uploaded bytes are served back from /mock-media so images
- * really render.
+ * handle: 400 with an array of validation messages, 409 on a duplicate slug or
+ * a reused campaign ID with changed content, 429 above 15 uploads/minute or 5
+ * campaign sends/minute, 404 for missing rows and 503 when media storage is not
+ * configured. Uploaded bytes are served back from /mock-media so images render.
  *
  * Dev scaffolding only — the console never imports it. Pair it with
  * VITE_MOCK_WALLET=1 (see src/dev/mock-wallet.ts) to click through the CMS.
@@ -365,6 +367,87 @@ function sniffImage(bytes, declaredType = '') {
 const uploadTimes = [];
 
 /* ------------------------------------------------------------------ */
+/* Notification campaigns                                              */
+/* ------------------------------------------------------------------ */
+
+const CAMPAIGN_ACTIONS = [
+  'NONE',
+  'OPEN_AIRTIME_PURCHASE',
+  'OPEN_DATA_PURCHASE',
+  'OPEN_CRYPTO_PURCHASE',
+  'OPEN_CRYPTO_DEPOSIT',
+  'OPEN_FIAT_DEPOSIT',
+  'OPEN_CRYPTO_TRANSFER',
+  'OPEN_FIAT_TRANSFER',
+  'OPEN_ROWN_TRANSFER',
+  'OPEN_REFERRALS',
+];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** campaignId -> { signature, summary }, so a retry returns the stored run. */
+const campaigns = new Map();
+const campaignSendTimes = [];
+
+function campaignSignature(body) {
+  return JSON.stringify({
+    title: body.title,
+    body: body.body,
+    actionType: body.actionType ?? 'NONE',
+    actionLabel: body.actionLabel ?? null,
+    imageUrl: body.imageUrl ?? null,
+    expiresAt: body.expiresAt ?? null,
+  });
+}
+
+function validateCampaign(body) {
+  const errors = [];
+
+  /* The request carries content only: the backend derives recipients from each
+     user's notification settings, so any audience field is rejected. */
+  for (const field of ['audience', 'userIds', 'confirmAllUsers']) {
+    if (body[field] !== undefined) {
+      errors.push(`${field} is not allowed; recipients are derived from user notification settings`);
+    }
+  }
+
+  if (typeof body.campaignId !== 'string' || !UUID_RE.test(body.campaignId)) {
+    errors.push('campaignId must be a valid UUID');
+  }
+
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  if (!title) errors.push('title should not be empty');
+  else if (title.length > 120) errors.push('title must be shorter than or equal to 120 characters');
+
+  const text = typeof body.body === 'string' ? body.body.trim() : '';
+  if (!text) errors.push('body should not be empty');
+  else if (text.length > 2000) errors.push('body must be shorter than or equal to 2000 characters');
+
+  if (body.actionType !== undefined && !CAMPAIGN_ACTIONS.includes(body.actionType)) {
+    errors.push('actionType must be one of the following values: ' + CAMPAIGN_ACTIONS.join(', '));
+  }
+  if (body.actionLabel !== undefined && body.actionLabel !== null && body.actionLabel !== '') {
+    if (typeof body.actionLabel !== 'string') errors.push('actionLabel must be a string');
+    else if (body.actionLabel.length > 60) errors.push('actionLabel must be shorter than or equal to 60 characters');
+    else if ((body.actionType || 'NONE') === 'NONE') errors.push('actionLabel must not be provided when actionType is NONE');
+  }
+
+  if (body.imageUrl !== undefined && body.imageUrl !== null && body.imageUrl !== '') {
+    if (typeof body.imageUrl !== 'string') errors.push('imageUrl must be a string');
+    else if (body.imageUrl.length > 2048) errors.push('imageUrl must be shorter than or equal to 2048 characters');
+    else if (!/^https:\/\//i.test(body.imageUrl)) errors.push('imageUrl must be a valid HTTPS URL');
+  }
+
+  if (body.expiresAt !== undefined && body.expiresAt !== null && body.expiresAt !== '') {
+    const date = new Date(body.expiresAt);
+    if (Number.isNaN(date.getTime())) errors.push('expiresAt must be a valid ISO-8601 date');
+    else if (date.getTime() <= Date.now()) errors.push('expiresAt must be in the future');
+    else if (date.getTime() > Date.now() + 365 * 24 * 60 * 60 * 1000) errors.push('expiresAt must be within one year');
+  }
+
+  return errors;
+}
+
+/* ------------------------------------------------------------------ */
 /* Validation (the same rules, and the same message shapes)            */
 /* ------------------------------------------------------------------ */
 
@@ -501,7 +584,8 @@ const server = createServer(async (req, res) => {
     }
     if (path === '/admin/auth/logout' && method === 'POST') return ok(res, 'Signed out', { ok: true });
 
-    if (path.startsWith('/admin/blog') && !(req.headers.authorization || '').startsWith('Bearer mock.')) {
+    const needsMockAuth = path.startsWith('/admin/blog') || path.startsWith('/admin/notifications');
+    if (needsMockAuth && !(req.headers.authorization || '').startsWith('Bearer mock.')) {
       return fail(res, 401, 'Missing or invalid admin token');
     }
 
@@ -701,6 +785,48 @@ const server = createServer(async (req, res) => {
         comments.splice(comments.findIndex(item => item.id === comment.id), 1);
         return ok(res, 'Blog comment deleted', { id: comment.id });
       }
+    }
+
+    /* ---- notification campaigns ---- */
+    if (path === '/admin/notifications/campaigns' && method === 'POST') {
+      const body = jsonOf(await readBody(req));
+      if (body === null) return fail(res, 400, ['Body must be valid JSON']);
+      const errors = validateCampaign(body);
+      if (errors.length) return fail(res, 400, errors);
+
+      campaignSendTimes.push(Date.now());
+      while (campaignSendTimes.length && campaignSendTimes[0] < Date.now() - 60_000) campaignSendTimes.shift();
+      if (campaignSendTimes.length > 5) {
+        return fail(res, 429, 'Too many campaign requests. Please wait a minute and try again.');
+      }
+
+      const signature = campaignSignature(body);
+      const stored = campaigns.get(body.campaignId);
+      // Reusing the same campaign ID and content is a safe retry; anything else
+      // would be a different campaign, which the API refuses.
+      if (stored) {
+        if (stored.signature === signature) {
+          return ok(res, 'Campaign already processed', stored.summary);
+        }
+        return fail(res, 409, 'This campaign ID was already used with different content.');
+      }
+
+      /* The real backend derives recipients from user notification settings.
+         The mock uses a fixed eligible population so the summary is stable. */
+      const recipientCount = Number(process.env.MOCK_CAMPAIGN_RECIPIENTS || 12840);
+      const suppressedCount = Math.round(recipientCount * 0.07);
+      const failedCount = process.env.MOCK_CAMPAIGN_PARTIAL === '1' ? Math.ceil(recipientCount * 0.02) : 0;
+      const acceptedCount = Math.max(0, recipientCount - suppressedCount - failedCount);
+      const summary = {
+        campaignId: body.campaignId,
+        recipientCount,
+        acceptedCount,
+        suppressedCount,
+        failedCount,
+        partial: failedCount > 0,
+      };
+      campaigns.set(body.campaignId, { signature, summary });
+      return ok(res, summary.partial ? 'Campaign partially sent' : 'Campaign sent', summary, 201);
     }
 
     /* The analytics screens need the real backend; say so instead of 404ing. */

@@ -10,7 +10,8 @@ export type Route =
   | { name: 'blog' }
   | { name: 'blog-editor'; postId: string | null }
   | { name: 'blog-media' }
-  | { name: 'blog-comments' };
+  | { name: 'blog-comments' }
+  | { name: 'campaigns' };
 
 export type RouteName = Route['name'];
 
@@ -48,6 +49,10 @@ export function parseRoute(hash: string): Route {
       return { name: 'blog-editor', postId: segments[1] };
     }
     return { name: 'blog' };
+  }
+
+  if (segments.length === 1 && segments[0].toLowerCase() === 'campaigns') {
+    return { name: 'campaigns' };
   }
 
   const page = segments[0].toLowerCase() as Page;
