@@ -26,14 +26,14 @@ describe('parseRoute', () => {
     expect(parseRoute(`#/blog/${UUID}/edit`)).toEqual({ name: 'blog-editor', postId: UUID });
     expect(parseRoute('#/blog/media')).toEqual({ name: 'blog-media' });
     expect(parseRoute('#/blog/comments')).toEqual({ name: 'blog-comments' });
-    expect(parseRoute('#/campaigns')).toEqual({ name: 'campaigns' });
-    expect(parseRoute('#/CAMPAIGNS')).toEqual({ name: 'campaigns' });
+    expect(parseRoute('#/campaigns')).toEqual({ name: 'marketing-new' });
+    expect(parseRoute('#/CAMPAIGNS')).toEqual({ name: 'marketing-new' });
   });
 
   it('falls back to the post list for anything it does not recognise', () => {
     expect(parseRoute('#/blog/not-a-uuid')).toEqual({ name: 'blog' });
     expect(parseRoute('#/blog/media/extra/deep')).toEqual({ name: 'blog-media' });
-    expect(parseRoute('#/campaigns/extra')).toEqual({ name: 'overview' });
+    expect(parseRoute('#/campaigns/extra')).toEqual({ name: 'marketing-new' });
     expect(parseRoute('#/nonsense')).toEqual({ name: 'overview' });
     expect(parseRoute('#/BLOG/Comments')).toEqual({ name: 'blog-comments' });
   });
@@ -53,7 +53,8 @@ describe('routeToHash', () => {
     expect(routeToHash({ name: 'blog-editor', postId: UUID })).toBe(`#/blog/${UUID}/edit`);
     expect(routeToHash({ name: 'blog-media' })).toBe('#/blog/media');
     expect(routeToHash({ name: 'blog-comments' })).toBe('#/blog/comments');
-    expect(routeToHash({ name: 'campaigns' })).toBe('#/campaigns');
+    expect(routeToHash({ name: 'marketing-overview' })).toBe('#/marketing');
+    expect(routeToHash({ name: 'marketing-new' })).toBe('#/marketing/new');
   });
 
   it('round-trips through parseRoute', () => {
@@ -65,7 +66,16 @@ describe('routeToHash', () => {
       { name: 'blog-editor', postId: UUID },
       { name: 'blog-media' },
       { name: 'blog-comments' },
-      { name: 'campaigns' },
+      { name: 'marketing-overview' },
+      { name: 'marketing-campaigns', status: null },
+      { name: 'marketing-campaigns', status: 'DRAFT' },
+      { name: 'marketing-new' },
+      { name: 'marketing-edit', campaignId: UUID },
+      { name: 'marketing-campaign', campaignId: UUID, tab: 'overview' },
+      { name: 'marketing-campaign', campaignId: UUID, tab: 'recipients' },
+      { name: 'marketing-templates' },
+      { name: 'marketing-template-editor', templateName: null },
+      { name: 'marketing-template-editor', templateName: 'Cashback Promotion' },
     ];
     for (const route of routes) {
       expect(parseRoute(routeToHash(route))).toEqual(route);
@@ -82,7 +92,7 @@ describe('isAnalyticsRoute', () => {
     expect(isAnalyticsRoute({ name: 'blog-editor', postId: null })).toBe(false);
     expect(isAnalyticsRoute({ name: 'blog-media' })).toBe(false);
     expect(isAnalyticsRoute({ name: 'blog-comments' })).toBe(false);
-    expect(isAnalyticsRoute({ name: 'campaigns' })).toBe(false);
+    expect(isAnalyticsRoute({ name: 'marketing-overview' })).toBe(false);
   });
 });
 
